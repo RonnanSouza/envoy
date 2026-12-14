@@ -558,7 +558,7 @@ message BufferSettings {
 // metadata as well as body may be added to the client's response. See :ref:`allowed_client_headers
 // <envoy_v3_api_field_extensions.filters.http.ext_authz.v3.AuthorizationResponse.allowed_client_headers>`
 // for details.
-// [#next-free-field: 11]
+// [#next-free-field: 12]
 message HttpService {
   option (udpa.annotations.versioning).previous_message_type =
       "envoy.config.filter.http.ext_authz.v2.HttpService";
@@ -575,6 +575,30 @@ message HttpService {
   // Replaces the value of authorization request header ``Path`` with this value.
   // Only one of ``path_prefix`` or ``path_override`` may be set.
   string path_override = 10;
+
+  // Replaces the value of the ``Host`` (``:authority``) header of the authorization request with
+  // this value. The value is used as is, with no substitution.
+  //
+  // If empty, the authorization request carries the ``Host`` header of the client request. This
+  // is the default.
+  //
+  // The value is set after the client request headers are copied, so it applies even when the
+  // ``Host`` header of the client request is not forwarded. The ``Host`` header cannot be set
+  // with :ref:`headers_to_add
+  // <envoy_v3_api_field_extensions.filters.http.ext_authz.v3.AuthorizationRequest.headers_to_add>`.
+  // To also send the ``Host`` header of the client request to the authorization service, add it
+  // under another name with ``headers_to_add``, for example an ``x-forwarded-host`` header with
+  // the value ``%REQ(:AUTHORITY)%``.
+  //
+  // .. note::
+  //   If the cluster of the authorization service sets :ref:`auto_sni
+  //   <envoy_v3_api_field_config.core.v3.UpstreamHttpProtocolOptions.auto_sni>` or
+  //   :ref:`auto_san_validation
+  //   <envoy_v3_api_field_config.core.v3.UpstreamHttpProtocolOptions.auto_san_validation>`, the
+  //   server name and the validated subject alternative name follow the ``Host`` header of the
+  //   authorization request, and therefore this value.
+  string host_override = 11
+      [(validate.rules).string = {well_known_regex: HTTP_HEADER_VALUE strict: false}];
 
   // Settings used for controlling authorization request metadata.
   AuthorizationRequest authorization_request = 7;

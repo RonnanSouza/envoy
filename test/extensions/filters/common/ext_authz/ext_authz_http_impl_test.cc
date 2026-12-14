@@ -1,4 +1,5 @@
 #include "envoy/extensions/filters/http/ext_authz/v3/ext_authz.pb.h"
+#include "envoy/extensions/filters/http/ext_authz/v3/ext_authz.pb.validate.h"
 #include "envoy/service/auth/v3/external_auth.pb.h"
 
 #include "source/common/common/empty_string.h"
@@ -245,6 +246,24 @@ TEST_F(ExtAuthzHttpClientTest, ClientConfigFromHttpServiceWithPathOverride) {
   EXPECT_EQ(cfg->pathOverride(), "/override");
 }
 
+// Verify host_override is read from an HttpService and applied by a client built on that config.
+// This is the constructor used for a per-route HTTP service.
+TEST_F(ExtAuthzHttpClientTest, ClientConfigFromHttpServiceWithHostOverride) {
+  envoy::extensions::filters::http::ext_authz::v3::HttpService http_service;
+  http_service.mutable_server_uri()->set_uri("ext_authz:9000");
+  http_service.mutable_server_uri()->set_cluster("ext_authz");
+  http_service.mutable_server_uri()->mutable_timeout()->set_seconds(0);
+  http_service.set_host_override("auth.example.com");
+  config_ = std::make_shared<ClientConfig>(http_service, /*encode_raw_headers=*/false,
+                                           /*timeout_ms=*/456, factory_context_);
+  EXPECT_EQ(config_->hostOverride(), "auth.example.com");
+
+  client_ = std::make_unique<RawHttpClientImpl>(cm_, config_);
+  Http::RequestMessagePtr message_ptr =
+      sendRequest({{":authority", "app.example.com"}, {":path", "/hello"}});
+  EXPECT_EQ(message_ptr->headers().getHostValue(), "auth.example.com");
+}
+
 TEST_F(ExtAuthzHttpClientTest, StreamInfo) {
   envoy::service::auth::v3::CheckRequest request;
   client_->check(request_callbacks_, request, parent_span_, stream_info_);
@@ -373,6 +392,137 @@ TEST_F(ExtAuthzHttpClientTest, PathOverrideMustStartWithSlash) {
   )EOF";
   EXPECT_THROW_WITH_MESSAGE(createConfig(yaml), EnvoyException,
                             "path_override should start with \"/\".");
+}
+
+// Verify host_override replaces the Host header and leaves the path alone.
+TEST_F(ExtAuthzHttpClientTest, AuthorizationOkWithHostOverride) {
+  const std::string yaml = R"EOF(
+  http_service:
+    server_uri:
+      uri: "ext_authz:9000"
+      cluster: "ext_authz"
+      timeout: 0.25s
+    host_override: "auth.example.com"
+  )EOF";
+  initialize(yaml);
+  EXPECT_EQ(config_->hostOverride(), "auth.example.com");
+  Http::RequestMessagePtr message_ptr =
+      sendRequest({{":authority", "app.example.com"}, {":path", "/hello"}});
+  EXPECT_EQ(message_ptr->headers().getHostValue(), "auth.example.com");
+  EXPECT_EQ(message_ptr->headers().getPathValue(), "/hello");
+}
+
+// Verify host_override replaces the Host header when the headers are read from header_map.
+TEST_F(ExtAuthzHttpClientTest, HostOverrideWithEncodeRawHeaders) {
+  const std::string yaml = R"EOF(
+  http_service:
+    server_uri:
+      uri: "ext_authz:9000"
+      cluster: "ext_authz"
+      timeout: 0.25s
+    host_override: "auth.example.com"
+  encode_raw_headers: true
+  )EOF";
+  initialize(yaml);
+  SendRequestOpts opts;
+  opts.encode_raw_headers = true;
+  Http::RequestMessagePtr message_ptr =
+      sendRequest({{":authority", "app.example.com"}, {":path", "/hello"}}, opts);
+  EXPECT_EQ(message_ptr->headers().get(Http::Headers::get().Host).size(), 1);
+  EXPECT_EQ(message_ptr->headers().getHostValue(), "auth.example.com");
+  EXPECT_EQ(message_ptr->headers().getPathValue(), "/hello");
+}
+
+// Verify the Host header of the client request is kept when host_override is not set.
+TEST_F(ExtAuthzHttpClientTest, HostUnchangedWithoutHostOverride) {
+  const std::string yaml = R"EOF(
+  http_service:
+    server_uri:
+      uri: "ext_authz:9000"
+      cluster: "ext_authz"
+      timeout: 0.25s
+  )EOF";
+  initialize(yaml);
+  EXPECT_TRUE(config_->hostOverride().empty());
+  Http::RequestMessagePtr message_ptr =
+      sendRequest({{":authority", "app.example.com"}, {":path", "/hello"}});
+  EXPECT_EQ(message_ptr->headers().getHostValue(), "app.example.com");
+}
+
+// Verify host_override is applied when the check request carries no Host header.
+TEST_F(ExtAuthzHttpClientTest, HostOverrideWhenHostNotForwarded) {
+  const std::string yaml = R"EOF(
+  http_service:
+    server_uri:
+      uri: "ext_authz:9000"
+      cluster: "ext_authz"
+      timeout: 0.25s
+    host_override: "auth.example.com"
+  )EOF";
+  initialize(yaml);
+  Http::RequestMessagePtr message_ptr = sendRequest({{":path", "/hello"}});
+  EXPECT_EQ(message_ptr->headers().getHostValue(), "auth.example.com");
+}
+
+// Verify host_override and path_override are applied together.
+TEST_F(ExtAuthzHttpClientTest, HostOverrideWithPathOverride) {
+  const std::string yaml = R"EOF(
+  http_service:
+    server_uri:
+      uri: "ext_authz:9000"
+      cluster: "ext_authz"
+      timeout: 0.25s
+    path_override: "/auth"
+    host_override: "auth.example.com"
+  )EOF";
+  initialize(yaml);
+  Http::RequestMessagePtr message_ptr =
+      sendRequest({{":authority", "app.example.com"}, {":path", "/hello"}});
+  EXPECT_EQ(message_ptr->headers().getHostValue(), "auth.example.com");
+  EXPECT_EQ(message_ptr->headers().getPathValue(), "/auth");
+}
+
+// Verify headers_to_add can still send the Host header of the client request under another name,
+// since its formatters read the client request and not the authorization request.
+TEST_F(ExtAuthzHttpClientTest, HostOverrideWithHeadersToAdd) {
+  const std::string yaml = R"EOF(
+  http_service:
+    server_uri:
+      uri: "ext_authz:9000"
+      cluster: "ext_authz"
+      timeout: 0.25s
+    host_override: "auth.example.com"
+    authorization_request:
+      headers_to_add:
+      - key: "x-forwarded-host"
+        value: "%REQ(:AUTHORITY)%"
+  )EOF";
+  initialize(yaml);
+
+  Http::TestRequestHeaderMapImpl client_request_headers{{":authority", "app.example.com"}};
+  ON_CALL(stream_info_, getRequestHeaders()).WillByDefault(Return(&client_request_headers));
+
+  Http::RequestMessagePtr message_ptr =
+      sendRequest({{":authority", "app.example.com"}, {":path", "/hello"}});
+  EXPECT_EQ(message_ptr->headers().getHostValue(), "auth.example.com");
+  const auto forwarded_host =
+      message_ptr->headers().get(Http::LowerCaseString(std::string("x-forwarded-host")));
+  ASSERT_EQ(forwarded_host.size(), 1);
+  EXPECT_EQ(forwarded_host[0]->value().getStringView(), "app.example.com");
+}
+
+// Verify a host_override that cannot be a header value is rejected by the proto validation.
+TEST_F(ExtAuthzHttpClientTest, HostOverrideRejectsInvalidValue) {
+  envoy::extensions::filters::http::ext_authz::v3::HttpService http_service;
+  http_service.mutable_server_uri()->set_uri("ext_authz:9000");
+  http_service.mutable_server_uri()->set_cluster("ext_authz");
+  http_service.mutable_server_uri()->mutable_timeout()->set_seconds(1);
+  http_service.set_host_override("auth.example.com");
+  EXPECT_NO_THROW(TestUtility::validate(http_service));
+
+  http_service.set_host_override("auth.example.com\r\nx-injected: 1");
+  EXPECT_THROW_WITH_REGEX(TestUtility::validate(http_service), ProtoValidationException,
+                          "HostOverride");
 }
 
 // Verify request body is set correctly when the normal body is empty and raw body is set.
